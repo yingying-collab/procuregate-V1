@@ -1,0 +1,6 @@
+{
+  "name": "ProcureGate — PR Screening & Procurement Email Automation",
+  "description": "ระบบรับคำขอสั่งซื้อ (PR) ตรวจสอบข้อมูลอัตโนมัติแบบ 2 ชั้น อนุมัติ PR และอนุมัติอีเมลแยกขั้นตอน พร้อมบันทึกตรวจสอบและรายงาน Google Sheets",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
