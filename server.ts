@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
+import { dbPing, getDbMode, getPool, initDatabase, writeAuditLog } from './server/db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -211,15 +212,17 @@ function checkRateLimit(key: string, maxRequests = 15, windowMs = 5 * 60 * 1000)
   return true;
 }
 
-function issueSessionForUser(user: ServerUserRecord): { token: string; user: PublicUserProfile } {
+async function issueSessionForUser(user: ServerUserRecord): Promise<{ token: string; user: PublicUserProfile }> {
   const sessionId = crypto.randomUUID();
   const now = Date.now();
-  activeSessions.set(sessionId, {
+  const session: ActiveSession = {
     sessionId,
     userId: user.id,
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
-  });
+  };
+  activeSessions.set(sessionId, session);
+  await persistSession(session);
   return {
     token: signSessionToken(sessionId, user.id),
     user: toPublicUser(user),
@@ -294,7 +297,160 @@ function createRequestId(): string {
   return crypto.randomUUID();
 }
 
+async function syncFromDatabase(): Promise<void> {
+  const pool = getPool();
+  if (!pool || getDbMode() !== 'postgres') return;
+
+  // Idempotently seed the 4 default accounts
+  for (const u of usersStore) {
+    await pool.query(
+      `INSERT INTO users (
+         id, email, display_name, role, requested_role, registration_reason,
+         department, auth_provider, mfa_enabled, active, approval_status,
+         password_salt, password_hash, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        u.id,
+        u.email,
+        u.displayName,
+        u.role,
+        u.requestedRole ?? null,
+        u.registrationReason ?? null,
+        u.department,
+        u.authProvider,
+        u.mfaEnabled,
+        u.active,
+        u.approvalStatus,
+        u.passwordSalt ?? null,
+        u.passwordHash ?? null,
+        u.createdAt,
+      ],
+    );
+  }
+
+  // If envBootstrapPasscode is set, apply it only to accounts without a password hash yet
+  if (envBootstrapPasscode) {
+    const missing = await pool.query('SELECT id FROM users WHERE password_hash IS NULL');
+    for (const row of missing.rows as Array<{ id: string }>) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPassword(envBootstrapPasscode, salt);
+      await pool.query('UPDATE users SET password_salt = $1, password_hash = $2 WHERE id = $3', [
+        salt,
+        hash,
+        row.id,
+      ]);
+    }
+  }
+
+  // Load all users from PostgreSQL into memory cache
+  const userRows = await pool.query('SELECT * FROM users ORDER BY created_at DESC');
+  usersStore.splice(
+    0,
+    usersStore.length,
+    ...userRows.rows.map((r) => ({
+      id: r.id as string,
+      email: r.email as string,
+      displayName: r.display_name as string,
+      role: r.role as UserRole,
+      requestedRole: (r.requested_role as UserRole | null) ?? undefined,
+      registrationReason: (r.registration_reason as string | null) ?? undefined,
+      department: r.department as string,
+      authProvider: r.auth_provider as ServerUserRecord['authProvider'],
+      mfaEnabled: Boolean(r.mfa_enabled),
+      active: Boolean(r.active),
+      approvalStatus: r.approval_status as AccountApprovalStatus,
+      createdAt: new Date(r.created_at as string | Date).toISOString(),
+      passwordSalt: (r.password_salt as string | null) ?? undefined,
+      passwordHash: (r.password_hash as string | null) ?? undefined,
+    })),
+  );
+
+  initialPasswordsClaimed = usersStore
+    .filter((u) => u.id.startsWith('usr-00'))
+    .some((u) => Boolean(u.passwordHash));
+
+  // Prune expired sessions and hydrate active ones
+  const now = Date.now();
+  await pool.query('DELETE FROM sessions WHERE expires_at <= $1', [now]);
+  const sessRows = await pool.query('SELECT session_id, user_id, created_at, expires_at FROM sessions');
+  activeSessions.clear();
+  for (const s of sessRows.rows) {
+    activeSessions.set(s.session_id as string, {
+      sessionId: s.session_id as string,
+      userId: s.user_id as string,
+      createdAt: Number(s.created_at),
+      expiresAt: Number(s.expires_at),
+    });
+  }
+}
+
+async function persistUser(user: ServerUserRecord): Promise<void> {
+  const pool = getPool();
+  if (!pool || getDbMode() !== 'postgres') return;
+  await pool.query(
+    `INSERT INTO users (
+       id, email, display_name, role, requested_role, registration_reason,
+       department, auth_provider, mfa_enabled, active, approval_status,
+       password_salt, password_hash, created_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+     ON CONFLICT (id) DO UPDATE SET
+       role = EXCLUDED.role,
+       mfa_enabled = EXCLUDED.mfa_enabled,
+       active = EXCLUDED.active,
+       approval_status = EXCLUDED.approval_status,
+       password_salt = EXCLUDED.password_salt,
+       password_hash = EXCLUDED.password_hash`,
+    [
+      user.id,
+      user.email,
+      user.displayName,
+      user.role,
+      user.requestedRole ?? null,
+      user.registrationReason ?? null,
+      user.department,
+      user.authProvider,
+      user.mfaEnabled,
+      user.active,
+      user.approvalStatus,
+      user.passwordSalt ?? null,
+      user.passwordHash ?? null,
+      user.createdAt,
+    ],
+  );
+}
+
+async function persistSession(session: ActiveSession): Promise<void> {
+  const pool = getPool();
+  if (!pool || getDbMode() !== 'postgres') return;
+  await pool.query(
+    `INSERT INTO sessions (session_id, user_id, created_at, expires_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (session_id) DO NOTHING`,
+    [session.sessionId, session.userId, session.createdAt, session.expiresAt],
+  );
+}
+
+async function deleteSession(sessionId: string): Promise<void> {
+  activeSessions.delete(sessionId);
+  const pool = getPool();
+  if (!pool || getDbMode() !== 'postgres') return;
+  await pool.query('DELETE FROM sessions WHERE session_id = $1', [sessionId]);
+}
+
+async function deleteSessionsForUser(userId: string): Promise<void> {
+  for (const [sid, sess] of activeSessions.entries()) {
+    if (sess.userId === userId) activeSessions.delete(sid);
+  }
+  const pool = getPool();
+  if (!pool || getDbMode() !== 'postgres') return;
+  await pool.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+}
+
 async function startServer() {
+  await initDatabase();
+  await syncFromDatabase();
+
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
@@ -325,12 +481,16 @@ async function startServer() {
     next();
   });
 
-  app.get('/api/v1/health', (_req, res) => {
+  app.get('/api/v1/health', async (_req, res) => {
+    const dbMode = getDbMode();
+    const dbConnected = dbMode === 'postgres' ? await dbPing() : false;
     res.json({
       data: {
         status: 'ok',
         timestamp: new Date().toISOString(),
         aiConfigured: isAiKeyConfigured(),
+        database: dbMode,
+        dbConnected,
       },
       meta: { requestId: createRequestId() },
     });
@@ -356,7 +516,7 @@ async function startServer() {
   });
 
   // One-time first-run password initialization when ADMIN_BOOTSTRAP_PASSCODE env is unset
-  app.post('/api/v1/auth/setup-initial', (req, res) => {
+  app.post('/api/v1/auth/setup-initial', async (req, res) => {
     const requestId = createRequestId();
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(`setup:${clientIp}`, 10)) {
@@ -395,9 +555,20 @@ async function startServer() {
         const salt = crypto.randomBytes(16).toString('hex');
         account.passwordSalt = salt;
         account.passwordHash = hashPassword(password, salt);
+        await persistUser(account);
       }
     }
     initialPasswordsClaimed = true;
+    await writeAuditLog({
+      id: `aud-${crypto.randomUUID()}`,
+      actorId: 'system',
+      actorName: 'Initial Setup',
+      actorRole: 'SYSTEM_WORKER',
+      action: 'POLICY_UPDATED',
+      entityType: 'USER_ACCOUNT',
+      entityId: 'seeded-accounts',
+      metadata: 'ตั้งรหัสผ่านเริ่มต้นสำหรับบัญชีระบบเรียบร้อยแล้ว',
+    });
 
     res.json({
       data: { configured: true },
@@ -406,7 +577,7 @@ async function startServer() {
   });
 
   // Single Email + Password Login (Blueprint Section 6)
-  app.post('/api/v1/auth/login', (req, res) => {
+  app.post('/api/v1/auth/login', async (req, res) => {
     const requestId = createRequestId();
     const { email, password } = req.body as { email?: string; password?: string };
     const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
@@ -481,7 +652,17 @@ async function startServer() {
       return;
     }
 
-    const session = issueSessionForUser(user);
+    const session = await issueSessionForUser(user);
+    await writeAuditLog({
+      id: `aud-${crypto.randomUUID()}`,
+      actorId: user.id,
+      actorName: user.displayName,
+      actorRole: user.role,
+      action: 'USER_LOGIN',
+      entityType: 'USER_ACCOUNT',
+      entityId: user.email,
+      metadata: `เข้าสู่ระบบสำเร็จ (${user.role})`,
+    });
     res.json({
       data: {
         token: session.token,
@@ -492,7 +673,7 @@ async function startServer() {
   });
 
   // Register New User Request -> Requires Admin / Super Admin Approval before activation
-  app.post('/api/v1/auth/register', (req, res) => {
+  app.post('/api/v1/auth/register', async (req, res) => {
     const requestId = createRequestId();
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(`reg:${clientIp}`, 10)) {
@@ -561,6 +742,17 @@ async function startServer() {
     };
 
     usersStore.unshift(pendingUser);
+    await persistUser(pendingUser);
+    await writeAuditLog({
+      id: `aud-${crypto.randomUUID()}`,
+      actorId: pendingUser.id,
+      actorName: pendingUser.displayName,
+      actorRole: 'USER',
+      action: 'USER_REGISTER_REQUESTED',
+      entityType: 'USER_ACCOUNT',
+      entityId: pendingUser.email,
+      metadata: `ขอลงทะเบียนสิทธิ์ ${safeRequestedRole} (รออนุมัติ)`,
+    });
     res.status(201).json({
       data: {
         pendingApproval: true,
@@ -578,9 +770,21 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v1/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
     if (req.authSessionId) {
-      activeSessions.delete(req.authSessionId);
+      await deleteSession(req.authSessionId);
+    }
+    if (req.authUser) {
+      await writeAuditLog({
+        id: `aud-${crypto.randomUUID()}`,
+        actorId: req.authUser.id,
+        actorName: req.authUser.displayName,
+        actorRole: req.authUser.role,
+        action: 'USER_LOGOUT',
+        entityType: 'USER_ACCOUNT',
+        entityId: req.authUser.email,
+        metadata: 'ออกจากระบบและยกเลิก session',
+      });
     }
     res.json({
       data: { loggedOut: true },
@@ -609,7 +813,7 @@ async function startServer() {
   });
 
   // Approve or Reject Pending Registration Request
-  app.post('/api/v1/admin/users/:id/decision', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/admin/users/:id/decision', requireAuth, async (req: AuthenticatedRequest, res) => {
     const requestId = createRequestId();
     const actor = req.authUser!;
     if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
@@ -645,6 +849,17 @@ async function startServer() {
     if (decision === 'REJECT') {
       target.approvalStatus = 'REJECTED';
       target.active = false;
+      await persistUser(target);
+      await writeAuditLog({
+        id: `aud-${crypto.randomUUID()}`,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        action: 'ROLE_CHANGED',
+        entityType: 'USER_ACCOUNT',
+        entityId: target.email,
+        metadata: 'ปฏิเสธคำขอลงทะเบียนผู้ใช้ใหม่',
+      });
       res.json({
         data: { user: toPublicUser(target) },
         meta: { requestId },
@@ -672,6 +887,17 @@ async function startServer() {
     target.mfaEnabled = false;
     target.approvalStatus = 'APPROVED';
     target.active = true;
+    await persistUser(target);
+    await writeAuditLog({
+      id: `aud-${crypto.randomUUID()}`,
+      actorId: actor.id,
+      actorName: actor.displayName,
+      actorRole: actor.role,
+      action: 'ROLE_CHANGED',
+      entityType: 'USER_ACCOUNT',
+      entityId: target.email,
+      metadata: `อนุมัติคำขอลงทะเบียนและกำหนดสิทธิ์ ${finalRole}`,
+    });
 
     res.json({
       data: { user: toPublicUser(target) },
@@ -680,7 +906,7 @@ async function startServer() {
   });
 
   // Super Admin Role & Active Status Updates
-  app.patch('/api/v1/admin/users/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/v1/admin/users/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     const requestId = createRequestId();
     if (req.authUser?.role !== 'SUPER_ADMIN') {
       res.status(403).json({
@@ -719,16 +945,148 @@ async function startServer() {
     if (typeof active === 'boolean') {
       target.active = active;
       if (!active) {
-        for (const [sid, sess] of activeSessions.entries()) {
-          if (sess.userId === target.id) activeSessions.delete(sid);
-        }
+        await deleteSessionsForUser(target.id);
       }
     }
+    await persistUser(target);
+    await writeAuditLog({
+      id: `aud-${crypto.randomUUID()}`,
+      actorId: req.authUser.id,
+      actorName: req.authUser.displayName,
+      actorRole: req.authUser.role,
+      action: 'ROLE_CHANGED',
+      entityType: 'USER_ACCOUNT',
+      entityId: target.email,
+      metadata: `อัปเดตผู้ใช้: role=${target.role}, active=${target.active}`,
+    });
 
     res.json({
       data: { user: toPublicUser(target) },
       meta: { requestId },
     });
+  });
+
+  // Server-side PR persistence & RBAC-filtered listing (PostgreSQL-backed)
+  app.get('/api/v1/prs', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const requestId = createRequestId();
+    const pool = getPool();
+    if (!pool || getDbMode() !== 'postgres') {
+      res.json({ data: { prs: [], database: 'memory' }, meta: { requestId } });
+      return;
+    }
+    try {
+      const user = req.authUser!;
+      const result =
+        user.role === 'USER'
+          ? await pool.query('SELECT * FROM pr_requests WHERE requester_id = $1 ORDER BY created_at DESC', [user.id])
+          : await pool.query('SELECT * FROM pr_requests ORDER BY created_at DESC');
+      res.json({
+        data: { prs: result.rows, database: 'postgres' },
+        meta: { requestId },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: 'DB_ERROR', message: err instanceof Error ? err.message : 'ไม่สามารถดึงรายการ PR ได้' },
+        meta: { requestId },
+      });
+    }
+  });
+
+  app.post('/api/v1/prs', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const requestId = createRequestId();
+    const pool = getPool();
+    if (!pool || getDbMode() !== 'postgres') {
+      res.status(503).json({
+        error: { code: 'DB_UNAVAILABLE', message: 'ฐานข้อมูล PostgreSQL ยังไม่ได้เชื่อมต่อ' },
+        meta: { requestId },
+      });
+      return;
+    }
+    try {
+      const user = req.authUser!;
+      const body = req.body as Record<string, unknown>;
+      const id = `pr-${crypto.randomUUID().slice(0, 8)}`;
+      const requestNo =
+        typeof body.requestNo === 'string' && body.requestNo.trim()
+          ? body.requestNo.trim()
+          : `PR-2569-${String(Date.now()).slice(-4)}`;
+      await pool.query(
+        `INSERT INTO pr_requests (
+           id, request_no, requester_id, requester_name, requester_email,
+           department, cost_center, channel, request_type, supplier, supplier_email,
+           required_date, notes, status, admin_owner_name, items, attachments, screening_results
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18::jsonb)`,
+        [
+          id,
+          requestNo,
+          user.id,
+          user.displayName,
+          user.email,
+          String(body.department || user.department),
+          String(body.costCenter || ''),
+          String(body.channel || 'WEB_FORM'),
+          String(body.requestType || 'STANDARD_PURCHASE'),
+          String(body.supplier || ''),
+          String(body.supplierEmail || ''),
+          String(body.requiredDate || ''),
+          String(body.notes || ''),
+          String(body.status || 'RECEIVED'),
+          String(body.adminOwnerName || ''),
+          JSON.stringify(body.items || []),
+          JSON.stringify(body.attachments || []),
+          JSON.stringify(body.screeningResults || []),
+        ],
+      );
+      await writeAuditLog({
+        id: `aud-${crypto.randomUUID()}`,
+        actorId: user.id,
+        actorName: user.displayName,
+        actorRole: user.role,
+        action: 'PR_CREATED',
+        entityType: 'PR',
+        entityId: requestNo,
+        metadata: 'สร้างคำขอสั่งซื้อ (PR) ใน PostgreSQL',
+      });
+      res.status(201).json({
+        data: { id, requestNo },
+        meta: { requestId },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: 'DB_ERROR', message: err instanceof Error ? err.message : 'ไม่สามารถบันทึก PR ได้' },
+        meta: { requestId },
+      });
+    }
+  });
+
+  // Append-only server Audit Logs (ADMIN / EMAIL_APPROVER / SUPER_ADMIN only)
+  app.get('/api/v1/audit-logs', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const requestId = createRequestId();
+    if (req.authUser?.role === 'USER') {
+      res.status(403).json({
+        error: { code: 'FORBIDDEN', message: 'ไม่มีสิทธิ์เข้าถึง Audit Log ทั้งระบบ' },
+        meta: { requestId },
+      });
+      return;
+    }
+    const pool = getPool();
+    if (!pool || getDbMode() !== 'postgres') {
+      res.json({ data: { auditLogs: [], database: 'memory' }, meta: { requestId } });
+      return;
+    }
+    try {
+      const limit = Math.min(Number(req.query.limit) || 100, 500);
+      const result = await pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT $1', [limit]);
+      res.json({
+        data: { auditLogs: result.rows, database: 'postgres' },
+        meta: { requestId },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { code: 'DB_ERROR', message: err instanceof Error ? err.message : 'ไม่สามารถดึง Audit Log ได้' },
+        meta: { requestId },
+      });
+    }
   });
 
   // Layer 2 AI PR Screening
