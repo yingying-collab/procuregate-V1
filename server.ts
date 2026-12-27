@@ -296,6 +296,7 @@ function createRequestId(): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
   app.use((req, res, next) => {

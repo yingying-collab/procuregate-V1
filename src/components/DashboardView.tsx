@@ -377,8 +377,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
                 return (
                   <div key={status} className="grid grid-cols-12 items-center gap-3 text-xs">
-                    <div className="col-span-5 font-medium text-slate-700 truncate">
-                      {PR_STATUS_META[status].label}
+                    <div
+                      className="col-span-5 font-medium text-slate-700 truncate"
+                      title={PR_STATUS_META[status].label}
+                    >
+                      {PR_STATUS_META[status].shortLabel}
                     </div>
                     <div className="col-span-5 h-2 bg-slate-100 rounded-sm overflow-hidden">
                       <div

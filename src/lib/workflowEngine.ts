@@ -6,47 +6,7 @@ import {
   PRStatus,
   ScreeningFinding,
   ScreeningResult,
-  UserProfile,
 } from '../types/procurement';
-
-export const DEMO_USERS: UserProfile[] = [
-  {
-    id: 'usr-001',
-    email: 'karn.w@company.co.th',
-    displayName: 'กานต์ วัฒนากูล',
-    role: 'USER',
-    department: 'ฝ่ายผลิตและซ่อมบำรุง',
-    authProvider: 'GOOGLE_WORKSPACE',
-    mfaEnabled: false,
-  },
-  {
-    id: 'usr-002',
-    email: 'suvimol.k@company.co.th',
-    displayName: 'สุวิมล กิจเจริญ',
-    role: 'ADMIN',
-    department: 'ฝ่ายจัดซื้อกลาง',
-    authProvider: 'GOOGLE_WORKSPACE',
-    mfaEnabled: true,
-  },
-  {
-    id: 'usr-003',
-    email: 'thanakorn.r@company.co.th',
-    displayName: 'ธนกร รัตนโชติ',
-    role: 'EMAIL_APPROVER',
-    department: 'ผู้จัดการฝ่ายจัดซื้อ',
-    authProvider: 'GOOGLE_WORKSPACE',
-    mfaEnabled: true,
-  },
-  {
-    id: 'usr-004',
-    email: 'admin.sec@company.co.th',
-    displayName: 'ณัฐพล อภิรักษ์',
-    role: 'SUPER_ADMIN',
-    department: 'ฝ่ายเทคโนโลยีสารสนเทศ',
-    authProvider: 'EMAIL_PASSWORD',
-    mfaEnabled: true,
-  },
-];
 
 export const PR_STATUS_META: Record<
   PRStatus,
