@@ -199,11 +199,21 @@ if (envBootstrapPasscode) {
 
 const activeSessions = new Map<string, ActiveSession>();
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+const RATE_LIMIT_MAX_KEYS = 5000;
 
 function checkRateLimit(key: string, maxRequests = 15, windowMs = 5 * 60 * 1000): boolean {
   const now = Date.now();
   const entry = rateLimitMap.get(key);
   if (!entry || now > entry.resetAt) {
+    if (rateLimitMap.size >= RATE_LIMIT_MAX_KEYS) {
+      for (const [k, v] of rateLimitMap.entries()) {
+        if (now > v.resetAt) rateLimitMap.delete(k);
+      }
+      if (rateLimitMap.size >= RATE_LIMIT_MAX_KEYS) {
+        const oldestKey = rateLimitMap.keys().next().value;
+        if (oldestKey) rateLimitMap.delete(oldestKey);
+      }
+    }
     rateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
@@ -211,6 +221,22 @@ function checkRateLimit(key: string, maxRequests = 15, windowMs = 5 * 60 * 1000)
   entry.count += 1;
   return true;
 }
+
+// Periodically purge expired rate-limit keys and sessions (unref so shutdown is never blocked)
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateLimitMap.entries()) {
+    if (now > v.resetAt) rateLimitMap.delete(k);
+  }
+  for (const [sid, sess] of activeSessions.entries()) {
+    if (now > sess.expiresAt) activeSessions.delete(sid);
+  }
+  const pool = getPool();
+  if (pool && getDbMode() === 'postgres') {
+    pool.query('DELETE FROM sessions WHERE expires_at <= $1', [now]).catch(() => {});
+  }
+}, 5 * 60 * 1000);
+cleanupTimer.unref();
 
 async function issueSessionForUser(user: ServerUserRecord): Promise<{ token: string; user: PublicUserProfile }> {
   const sessionId = crypto.randomUUID();

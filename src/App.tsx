@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   FileSpreadsheet,
   FileText,
@@ -37,14 +37,29 @@ import {
 } from './lib/workflowEngine';
 import { apiUrl } from './lib/api';
 import { SimulatedGmailMessage, createInitialSeedState } from './data/seedData';
-import { DashboardView } from './components/DashboardView';
-import { PRPortalView } from './components/PRPortalView';
-import { EmailApprovalView } from './components/EmailApprovalView';
-import { ProcurementChatView } from './components/ProcurementChatView';
-import { SheetsReportingView } from './components/SheetsReportingView';
-import { AuditLogView } from './components/AuditLogView';
 import { LoginView } from './components/LoginView';
-import { UserManagementView } from './components/UserManagementView';
+
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView })),
+);
+const PRPortalView = lazy(() =>
+  import('./components/PRPortalView').then((m) => ({ default: m.PRPortalView })),
+);
+const EmailApprovalView = lazy(() =>
+  import('./components/EmailApprovalView').then((m) => ({ default: m.EmailApprovalView })),
+);
+const ProcurementChatView = lazy(() =>
+  import('./components/ProcurementChatView').then((m) => ({ default: m.ProcurementChatView })),
+);
+const SheetsReportingView = lazy(() =>
+  import('./components/SheetsReportingView').then((m) => ({ default: m.SheetsReportingView })),
+);
+const AuditLogView = lazy(() =>
+  import('./components/AuditLogView').then((m) => ({ default: m.AuditLogView })),
+);
+const UserManagementView = lazy(() =>
+  import('./components/UserManagementView').then((m) => ({ default: m.UserManagementView })),
+);
 
 type NavTab = 'dashboard' | 'prs' | 'emails' | 'chat' | 'sheets' | 'audit' | 'users';
 
@@ -129,13 +144,16 @@ export default function App() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Persist workflow data (not auth credentials/tokens) to localStorage
+  // Persist workflow data (not auth credentials/tokens) to localStorage with debounce
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // ignore quota errors
-    }
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {
+        // ignore quota errors
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, [state]);
 
   // Ensure initial seeded pending draft has real canonical SHA-256 hash
@@ -1344,7 +1362,14 @@ export default function App() {
 
         {/* Main Viewport Canvas */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
-          {activeTab === 'dashboard' && (
+          <Suspense
+            fallback={
+              <div className="rounded-lg border border-slate-200 bg-white p-8 text-sm text-slate-500">
+                กำลังโหลดหน้าจอ...
+              </div>
+            }
+          >
+            {activeTab === 'dashboard' && (
             <DashboardView
               currentUser={currentUser}
               prs={state.prs}
@@ -1474,6 +1499,7 @@ export default function App() {
                 }
               />
             )}
+          </Suspense>
         </main>
       </div>
     </div>
